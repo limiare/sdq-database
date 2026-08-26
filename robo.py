@@ -63,12 +63,14 @@ session.headers.update({
         "application/xml;q=0.9,"
         "image/avif,image/webp,*/*;q=0.8"
     ),
-    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+    "Accept-Language": (
+        "pt-BR,pt;q=0.9,en;q=0.8"
+    ),
 })
 
 
 # ============================================================
-# BANCO
+# BANCO DE DADOS
 # ============================================================
 
 db = sqlite3.connect(
@@ -126,7 +128,7 @@ db.commit()
 
 
 # ============================================================
-# AUXILIARES
+# FUNÇÕES AUXILIARES
 # ============================================================
 
 def normalizar_url(valor, base):
@@ -145,13 +147,15 @@ def normalizar_url(valor, base):
     if valor.lower().startswith("javascript:"):
         return None
 
-    valor = urljoin(
-        base,
-        valor
-    )
-
     try:
-        partes = urlparse(valor)
+        valor = urljoin(
+            base,
+            valor
+        )
+
+        partes = urlparse(
+            valor
+        )
 
         if partes.scheme not in (
             "http",
@@ -169,7 +173,9 @@ def normalizar_url(valor, base):
 
 def nome_seguro(nome):
 
-    nome = unquote(nome)
+    nome = unquote(
+        str(nome)
+    )
 
     nome = re.sub(
         r"[^\w.\-]+",
@@ -178,7 +184,9 @@ def nome_seguro(nome):
         flags=re.UNICODE
     )
 
-    nome = nome.strip("._")
+    nome = nome.strip(
+        "._"
+    )
 
     if not nome:
         nome = "arquivo"
@@ -186,7 +194,7 @@ def nome_seguro(nome):
     return nome[:180]
 
 
-def sha256(data):
+def calcular_sha256(data):
 
     return hashlib.sha256(
         data
@@ -202,38 +210,63 @@ def identificar_tipo(response):
 
     content_type = (
         response.headers
-        .get("Content-Type", "")
+        .get(
+            "Content-Type",
+            ""
+        )
         .lower()
     )
 
-    inicio = response.content[:16]
+    inicio = response.content[:32]
 
     # PDF verdadeiro
-    if inicio.startswith(b"%PDF"):
+    if inicio.startswith(
+        b"%PDF"
+    ):
         return "PDF"
 
     # ZIP
-    if inicio.startswith(b"PK"):
+    if inicio.startswith(
+        b"PK"
+    ):
         return "ZIP"
 
-    # Imagens
-    if (
-        inicio.startswith(b"\x89PNG")
-        or inicio.startswith(b"\xff\xd8\xff")
-        or inicio.startswith(b"GIF8")
-        or inicio.startswith(b"RIFF")
+    # PNG
+    if inicio.startswith(
+        b"\x89PNG"
+    ):
+        return "IMAGEM"
+
+    # JPEG
+    if inicio.startswith(
+        b"\xff\xd8\xff"
+    ):
+        return "IMAGEM"
+
+    # GIF
+    if inicio.startswith(
+        b"GIF8"
+    ):
+        return "IMAGEM"
+
+    # RIFF / WEBP
+    if inicio.startswith(
+        b"RIFF"
     ):
         return "IMAGEM"
 
     if "application/pdf" in content_type:
         return "PDF"
 
-    if content_type.startswith("image/"):
+    if content_type.startswith(
+        "image/"
+    ):
         return "IMAGEM"
 
     if (
         "text/html" in content_type
-        or "application/xhtml+xml"
+        or
+        "application/xhtml+xml"
         in content_type
     ):
         return "HTML"
@@ -243,13 +276,16 @@ def identificar_tipo(response):
 
 def salvar_debug(url, response):
 
-    digest = sha256(
+    digest = calcular_sha256(
         response.content
     )
 
     arquivo = (
         PASTA_DEBUG
-        / (digest + ".bin")
+        / (
+            digest
+            + ".bin"
+        )
     )
 
     arquivo.write_bytes(
@@ -260,10 +296,13 @@ def salvar_debug(url, response):
 
 
 # ============================================================
-# EXTRAÇÃO DE CANDIDATOS
+# DESCOBRIR URLS
 # ============================================================
 
-def descobrir_candidatos(html, base):
+def descobrir_candidatos(
+    html,
+    base
+):
 
     soup = BeautifulSoup(
         html,
@@ -271,7 +310,6 @@ def descobrir_candidatos(html, base):
     )
 
     candidatos = []
-
     vistos = set()
 
     def adicionar(
@@ -288,15 +326,12 @@ def descobrir_candidatos(html, base):
         if not destino:
             return
 
-        chave = (
-            destino,
-            metodo
-        )
-
-        if chave in vistos:
+        if destino in vistos:
             return
 
-        vistos.add(chave)
+        vistos.add(
+            destino
+        )
 
         candidatos.append({
             "url": destino,
@@ -305,7 +340,7 @@ def descobrir_candidatos(html, base):
         })
 
     # --------------------------------------------------------
-    # TODOS OS ATRIBUTOS
+    # TODOS OS ELEMENTOS E ATRIBUTOS
     # --------------------------------------------------------
 
     for tag in soup.find_all(True):
@@ -315,12 +350,15 @@ def descobrir_candidatos(html, base):
             strip=True
         )
 
-        for atributo, valor in tag.attrs.items():
+        for atributo, valor in (
+            tag.attrs.items()
+        ):
 
             if isinstance(
                 valor,
                 list
             ):
+
                 valor = " ".join(
                     str(x)
                     for x in valor
@@ -344,7 +382,7 @@ def descobrir_candidatos(html, base):
             )
 
     # --------------------------------------------------------
-    # URLs ABSOLUTAS NO HTML
+    # URLS ABSOLUTAS ESCRITAS NO HTML
     # --------------------------------------------------------
 
     for valor in re.findall(
@@ -363,20 +401,22 @@ def descobrir_candidatos(html, base):
         )
 
     # --------------------------------------------------------
-    # CAMINHOS DE DOCUMENTOS
+    # ARQUIVOS ESCRITOS NO HTML
     # --------------------------------------------------------
 
-    extensoes = (
-        r"pdf|PDF|doc|DOC|docx|DOCX|"
-        r"zip|ZIP|png|PNG|jpg|JPG|"
-        r"jpeg|JPEG|gif|GIF"
-    )
-
     padrao = (
-        r'["\']([^"\']+\.'
-        + r'(?:'
-        + extensoes
-        + r'))["\']'
+        r'["\']'
+        r'([^"\']+\.(?:'
+        r'pdf|PDF|'
+        r'doc|DOC|'
+        r'docx|DOCX|'
+        r'zip|ZIP|'
+        r'png|PNG|'
+        r'jpg|JPG|'
+        r'jpeg|JPEG|'
+        r'gif|GIF'
+        r'))'
+        r'["\']'
     )
 
     for valor in re.findall(
@@ -394,53 +434,55 @@ def descobrir_candidatos(html, base):
 
 
 # ============================================================
-# EXTRAIR TÍTULOS DA PÁGINA
+# EXTRAIR INFORMAÇÕES TEXTUAIS DA PÁGINA
 # ============================================================
 
-def extrair_itens(html):
+def extrair_texto_completo(
+    html
+):
 
     soup = BeautifulSoup(
         html,
         "html.parser"
     )
 
-    textos = []
+    for tag in soup([
+        "script",
+        "style",
+        "noscript"
+    ]):
 
-    marcadores = [
-        "One-sided SDQ",
-        "P2-4",
-        "P4-17",
-        "T2-4",
-        "T4-17",
-        "S11-17",
-        "Scoring instructions",
-        "Black-and-white overlays",
-    ]
+        tag.decompose()
 
-    texto_total = soup.get_text(
+    return soup.get_text(
         "\n",
         strip=True
     )
 
-    for linha in texto_total.splitlines():
+
+def extrair_itens_sdq(
+    html
+):
+
+    texto = extrair_texto_completo(
+        html
+    )
+
+    linhas = []
+
+    for linha in texto.splitlines():
 
         linha = linha.strip()
 
-        if not linha:
-            continue
-
-        for marcador in marcadores:
-
-            if marcador.lower() in linha.lower():
-
-                textos.append(
-                    linha
-                )
-
-                break
+        if linha:
+            linhas.append(
+                linha
+            )
 
     return list(
-        dict.fromkeys(textos)
+        dict.fromkeys(
+            linhas
+        )
     )
 
 
@@ -455,9 +497,10 @@ def salvar_pdf(
 
     data = response.content
 
-    digest = sha256(data)
+    digest = calcular_sha256(
+        data
+    )
 
-    # Verificar duplicidade REAL
     existente = db.execute(
         """
         SELECT arquivo
@@ -466,7 +509,9 @@ def salvar_pdf(
         AND tipo = 'PDF'
         LIMIT 1
         """,
-        (digest,)
+        (
+            digest,
+        )
     ).fetchone()
 
     if existente:
@@ -478,12 +523,12 @@ def salvar_pdf(
 
         return existente[0]
 
-    caminho_url = urlparse(
+    caminho = urlparse(
         response.url
     ).path
 
     nome = Path(
-        unquote(caminho_url)
+        unquote(caminho)
     ).name
 
     nome = nome_seguro(
@@ -493,6 +538,7 @@ def salvar_pdf(
     if not nome.lower().endswith(
         ".pdf"
     ):
+
         nome += ".pdf"
 
     destino = (
@@ -526,7 +572,7 @@ def salvar_pdf(
     )
 
     # --------------------------------------------------------
-    # TEXTO DO PDF
+    # EXTRAIR TEXTO
     # --------------------------------------------------------
 
     texto = ""
@@ -578,6 +624,10 @@ def salvar_pdf(
         encoding="utf-8"
     )
 
+    # --------------------------------------------------------
+    # BANCO
+    # --------------------------------------------------------
+
     db.execute(
         """
         INSERT INTO arquivos
@@ -605,11 +655,13 @@ def salvar_pdf(
 
     db.commit()
 
-    return str(destino)
+    return str(
+        destino
+    )
 
 
 # ============================================================
-# INÍCIO
+# INÍCIO DA COLETA
 # ============================================================
 
 print()
@@ -617,10 +669,18 @@ print("=" * 70)
 print("COLETA ÚNICA DO SDQ")
 print("=" * 70)
 print()
-print("URL:")
-print(URL)
+print(
+    "URL INICIAL:"
+)
+print(
+    URL_INICIAL
+)
 print()
 
+
+# ============================================================
+# ACESSAR PÁGINA
+# ============================================================
 
 try:
 
@@ -664,8 +724,9 @@ try:
 
 except Exception as erro:
 
+    print()
     print(
-        "ERRO AO ACESSAR SDQ:"
+        "ERRO AO ACESSAR A PÁGINA:"
     )
 
     print(
@@ -675,7 +736,10 @@ except Exception as erro:
     db.execute(
         """
         INSERT INTO erros
-        (url, erro)
+        (
+            url,
+            erro
+        )
         VALUES (?, ?)
         """,
         (
@@ -685,7 +749,6 @@ except Exception as erro:
     )
 
     db.commit()
-
     db.close()
 
     raise SystemExit(1)
@@ -709,13 +772,15 @@ html_path.write_text(
 
 print()
 print(
-    "HTML salvo em:",
+    "HTML SALVO:"
+)
+print(
     html_path
 )
 
 
 # ============================================================
-# REGISTRAR PÁGINA
+# TÍTULO
 # ============================================================
 
 soup = BeautifulSoup(
@@ -731,6 +796,11 @@ if soup.title:
         " ",
         strip=True
     )
+
+
+# ============================================================
+# REGISTRAR PÁGINA NO BANCO
+# ============================================================
 
 db.execute(
     """
@@ -762,16 +832,35 @@ db.commit()
 
 
 # ============================================================
-# ITENS SDQ
+# SALVAR TEXTO COMPLETO DA PÁGINA
 # ============================================================
 
-itens = extrair_itens(
+texto_pagina = extrair_texto_completo(
+    html
+)
+
+texto_pagina_path = (
+    BASE
+    / "pagina_inicial.txt"
+)
+
+texto_pagina_path.write_text(
+    texto_pagina,
+    encoding="utf-8"
+)
+
+
+# ============================================================
+# IDENTIFICAR ITENS
+# ============================================================
+
+itens = extrair_itens_sdq(
     html
 )
 
 print()
 print(
-    "ITENS SDQ IDENTIFICADOS:",
+    "LINHAS/TEXTOS IDENTIFICADOS:",
     len(itens)
 )
 
@@ -834,7 +923,7 @@ with csv_path.open(
     ])
 
     # --------------------------------------------------------
-    # TESTAR CANDIDATOS
+    # TESTAR CADA CANDIDATO
     # --------------------------------------------------------
 
     for numero, candidato in enumerate(
@@ -846,7 +935,13 @@ with csv_path.open(
 
         print()
         print(
-            "[" + str(numero) + "/"
+            "-" * 70
+        )
+
+        print(
+            "["
+            + str(numero)
+            + "/"
             + str(len(candidatos))
             + "]"
         )
@@ -891,7 +986,7 @@ with csv_path.open(
             )
 
             print(
-                "BYTES:",
+                "PRIMEIROS BYTES:",
                 bytes_hex
             )
 
@@ -942,7 +1037,7 @@ with csv_path.open(
             db.commit()
 
             # ------------------------------------------------
-            # PDF REAL
+            # PDF
             # ------------------------------------------------
 
             if tipo == "PDF":
@@ -973,12 +1068,12 @@ with csv_path.open(
                 )
 
             # ------------------------------------------------
-            # HTML SUSPEITO
+            # HTML
             # ------------------------------------------------
 
             elif tipo == "HTML":
 
-                digest = sha256(
+                digest = calcular_sha256(
                     r.content
                 )
 
@@ -1010,7 +1105,10 @@ with csv_path.open(
             db.execute(
                 """
                 INSERT INTO erros
-                (url, erro)
+                (
+                    url,
+                    erro
+                )
                 VALUES (?, ?)
                 """,
                 (
@@ -1023,81 +1121,4 @@ with csv_path.open(
 
 
 # ============================================================
-# BUSCAR PDF LITERALMENTE NO HTML
-# ============================================================
-
-pdfs_no_html = re.findall(
-    r'[^"\'>\s]+\.pdf(?:\?[^"\'>\s]*)?',
-    html,
-    flags=re.IGNORECASE
-)
-
-pdfs_no_html = list(
-    dict.fromkeys(
-        pdfs_no_html
-    )
-)
-
-print()
-print(
-    "REFERÊNCIAS .PDF ENCONTRADAS NO HTML:",
-    len(pdfs_no_html)
-)
-
-for valor in pdfs_no_html:
-
-    print(
-        "PDF NO HTML:",
-        valor
-    )
-
-
-# ============================================================
-# RESUMO
-# ============================================================
-
-quantidade_links = db.execute(
-    """
-    SELECT COUNT(*)
-    FROM links
-    """
-).fetchone()[0]
-
-quantidade_pdfs = db.execute(
-    """
-    SELECT COUNT(*)
-    FROM arquivos
-    WHERE tipo = 'PDF'
-    """
-).fetchone()[0]
-
-quantidade_erros = db.execute(
-    """
-    SELECT COUNT(*)
-    FROM erros
-    """
-).fetchone()[0]
-
-
-resumo = {
-    "url_inicial": URL_INICIAL,
-    "url_final": response.url,
-    "status": response.status_code,
-    "content_type": response.headers.get(
-        "Content-Type",
-        ""
-    ),
-    "itens_sdq": len(itens),
-    "candidatos_url": len(candidatos),
-    "referencias_pdf_html": len(
-        pdfs_no_html
-    ),
-    "links_testados": quantidade_links,
-    "pdfs_baixados": quantidade_pdfs,
-    "erros": quantidade_erros
-}
-
-
-resumo_path = (
-    PASTA_DB
- 
+# PROCURAR REFERÊNCIAS .PD
