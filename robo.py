@@ -1,15 +1,10 @@
 import csv
 import hashlib
 import json
-import re
 import sqlite3
-import time
 import zipfile
-
-from collections import deque
-from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse, unquote
+from urllib.parse import urljoin, urlparse, unquote
 
 import requests
 from bs4 import BeautifulSoup
@@ -22,590 +17,271 @@ from pypdf import PdfReader
 
 URL_INICIAL = (
     "https://www.sdqinfo.org/py/sdqinfo/b3.py"
-    "?language=Portugueseqz%28Brazil%29"
+    "?language=Portugueseqz(Brazil)"
 )
 
 DOMINIO = "www.sdqinfo.org"
 
-# Vamos rastrear páginas do SDQ.
-PREFIXOS_PERMITIDOS = (
-    "/py/sdqinfo/",
-)
-
-MAX_PAGINAS = 5000
-MAX_PROFUNDIDADE = 20
-TIMEOUT = 60
-INTERVALO = 0.5
-
-MAX_HTML = 30 * 1024 * 1024
-MAX_PDF = 150 * 1024 * 1024
-
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 "
-        "(compatible; SDQ-Database-Collector/1.0)"
-    ),
-    "Accept": (
-        "text/html,application/xhtml+xml,"
-        "application/pdf,*/*"
-    ),
-    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+    "User-Agent": "Mozilla/5.0 SDQ-Database-Collector/1.0"
 }
-
-
-# ============================================================
-# DIRETÓRIOS
-# ============================================================
 
 BASE = Path("dados")
 
-HTML_DIR = BASE / "paginas" / "html"
-TXT_DIR = BASE / "paginas" / "texto"
-
-PDF_DIR = BASE / "pdfs" / "originais"
-PDF_TXT_DIR = BASE / "pdfs" / "texto"
-
-IMAGEM_DIR = BASE / "imagens"
-
-DATABASE_DIR = BASE / "database"
-LINKS_DIR = BASE / "links"
-RELATORIO_DIR = BASE / "relatorio"
+HTML_DIR = BASE / "html"
+TEXT_DIR = BASE / "texto"
+PDF_DIR = BASE / "pdfs"
+PDF_TEXT_DIR = BASE / "pdfs_texto"
+LINK_DIR = BASE / "links"
+DB_DIR = BASE / "database"
 LOG_DIR = BASE / "logs"
-
-DB_FILE = DATABASE_DIR / "sdq_database.sqlite"
 
 for pasta in [
     HTML_DIR,
-    TXT_DIR,
+    TEXT_DIR,
     PDF_DIR,
-    PDF_TXT_DIR,
-    IMAGEM_DIR,
-    DATABASE_DIR,
-    LINKS_DIR,
-    RELATORIO_DIR,
+    PDF_TEXT_DIR,
+    LINK_DIR,
+    DB_DIR,
     LOG_DIR,
 ]:
-    pasta.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    pasta.mkdir(parents=True, exist_ok=True)
 
-
-# ============================================================
-# SESSÃO HTTP
-# ============================================================
 
 session = requests.Session()
 session.headers.update(HEADERS)
 
 
 # ============================================================
-# UTILIDADES
+# BANCO DE DADOS
 # ============================================================
 
-def agora():
-    return datetime.now(
-        timezone.utc
-    ).isoformat()
+DB = DB_DIR / "sdq.sqlite"
+
+conn = sqlite3.connect(DB)
+
+conn.executescript("""
+CREATE TABLE IF NOT EXISTS paginas (
+    id INTEGER PRIMARY KEY,
+    url TEXT UNIQUE,
+    titulo TEXT,
+    arquivo_html TEXT,
+    arquivo_texto TEXT
+);
+
+CREATE TABLE IF NOT EXISTS links (
+    id INTEGER PRIMARY KEY,
+    pagina_origem TEXT,
+    texto TEXT,
+    url TEXT,
+    tipo TEXT,
+    url_final TEXT,
+    status INTEGER,
+    content_type TEXT
+);
+
+CREATE TABLE IF NOT EXISTS documentos (
+    id INTEGER PRIMARY KEY,
+    url TEXT UNIQUE,
+    url_final TEXT,
+    pagina_origem TEXT,
+    nome TEXT,
+    arquivo_pdf TEXT,
+    arquivo_texto TEXT,
+    paginas INTEGER,
+    tamanho INTEGER,
+    sha256 TEXT
+);
+
+CREATE TABLE IF NOT EXISTS erros (
+    id INTEGER PRIMARY KEY,
+    url TEXT,
+    mensagem TEXT
+);
+""")
+
+conn.commit()
 
 
-def sha256_bytes(data):
-    return hashlib.sha256(
-        data
-    ).hexdigest()
+# ============================================================
+# FUNÇÕES
+# ============================================================
 
+def nome_seguro(nome):
 
-def limpar_texto(texto):
+    nome = unquote(nome)
 
-    if not texto:
-        return ""
-
-    texto = texto.replace(
-        "\xa0",
-        " "
+    nome = "".join(
+        c if c.isalnum() or c in "._-" else "_"
+        for c in nome
     )
 
-    linhas = []
-
-    for linha in texto.splitlines():
-
-        linha = re.sub(
-            r"[ \t]+",
-            " ",
-            linha
-        ).strip()
-
-        if linha:
-            linhas.append(linha)
-
-    return "\n".join(linhas)
-
-
-def nome_seguro(texto):
-
-    texto = unquote(
-        texto or ""
-    )
-
-    texto = re.sub(
-        r"[^\w.\-]+",
-        "_",
-        texto,
-        flags=re.UNICODE
-    )
-
-    texto = texto.strip(
-        "._"
-    )
-
-    if not texto:
-        texto = "arquivo"
-
-    return texto[:180]
+    return nome[:180] or "arquivo"
 
 
 def normalizar_url(url, base=None):
 
     if base:
-        url = urljoin(
-            base,
-            url
-        )
+        url = urljoin(base, url)
 
-    parsed = urlparse(
-        url.strip()
-    )
+    p = urlparse(url)
 
-    if parsed.scheme.lower() not in (
-        "http",
-        "https"
-    ):
+    if p.scheme not in ("http", "https"):
         return None
 
-    host = parsed.netloc.lower()
-
-    caminho = parsed.path or "/"
-
-    return urlunparse(
-        (
-            parsed.scheme.lower(),
-            host,
-            caminho,
-            "",
-            parsed.query,
-            ""
-        )
-    )
+    return p._replace(
+        fragment=""
+    ).geturl()
 
 
-def eh_sdq(url):
+def sha256(data):
 
-    parsed = urlparse(url)
-
-    host = parsed.netloc.lower()
-
-    return (
-        host == DOMINIO
-        or host.endswith(
-            "." + DOMINIO
-        )
-    )
+    return hashlib.sha256(data).hexdigest()
 
 
-def eh_pagina_sdq(url):
+def identificar_tipo(response):
 
-    if not eh_sdq(url):
-        return False
+    content_type = response.headers.get(
+        "Content-Type",
+        ""
+    ).lower()
 
-    caminho = urlparse(url).path
+    inicio = response.content[:10]
 
-    return caminho.startswith(
-        PREFIXOS_PERMITIDOS
-    )
-
-
-def parece_pdf(url):
-
-    return (
-        ".pdf" in
-        urlparse(url).path.lower()
-        or ".pdf" in url.lower()
-    )
-
-
-# ============================================================
-# BANCO
-# ============================================================
-
-def criar_banco():
-
-    conn = sqlite3.connect(
-        DB_FILE
-    )
-
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS paginas (
-            id INTEGER PRIMARY KEY,
-            url TEXT UNIQUE,
-            url_final TEXT,
-            titulo TEXT,
-            profundidade INTEGER,
-            arquivo_html TEXT,
-            arquivo_texto TEXT,
-            tamanho INTEGER,
-            sha256 TEXT,
-            coletado_em TEXT,
-            status TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS links (
-            id INTEGER PRIMARY KEY,
-            pagina_origem TEXT,
-            texto TEXT,
-            url TEXT,
-            tipo_detectado TEXT,
-            url_final TEXT,
-            status_http INTEGER,
-            content_type TEXT,
-            coletado_em TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS documentos (
-            id INTEGER PRIMARY KEY,
-            url TEXT UNIQUE,
-            url_final TEXT,
-            pagina_origem TEXT,
-            nome TEXT,
-            arquivo_pdf TEXT,
-            arquivo_texto TEXT,
-            paginas INTEGER,
-            tamanho INTEGER,
-            sha256 TEXT,
-            content_type TEXT,
-            coletado_em TEXT,
-            status TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS imagens (
-            id INTEGER PRIMARY KEY,
-            url TEXT UNIQUE,
-            url_final TEXT,
-            pagina_origem TEXT,
-            arquivo TEXT,
-            content_type TEXT,
-            tamanho INTEGER,
-            sha256 TEXT,
-            coletado_em TEXT,
-            status TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS erros (
-            id INTEGER PRIMARY KEY,
-            url TEXT,
-            pagina_origem TEXT,
-            tipo TEXT,
-            mensagem TEXT,
-            coletado_em TEXT
-        );
-        """
-    )
-
-    conn.commit()
-
-    return conn
-
-
-conn = criar_banco()
-
-
-# ============================================================
-# ESTATÍSTICAS
-# ============================================================
-
-stats = {
-    "inicio": agora(),
-    "paginas": 0,
-    "links": 0,
-    "pdfs_detectados": 0,
-    "pdfs_baixados": 0,
-    "imagens": 0,
-    "erros": 0,
-}
-
-
-# ============================================================
-# DOWNLOAD GENÉRICO
-# ============================================================
-
-def requisitar(url):
-
-    time.sleep(
-        INTERVALO
-    )
-
-    resposta = session.get(
-        url,
-        timeout=TIMEOUT,
-        allow_redirects=True
-    )
-
-    return resposta
-
-
-# ============================================================
-# IDENTIFICAÇÃO DE RECURSO
-# ============================================================
-
-def identificar_tipo(
-    url,
-    resposta
-):
-
-    content_type = (
-        resposta.headers
-        .get(
-            "Content-Type",
-            ""
-        )
-        .lower()
-    )
-
-    dados = resposta.content[:20]
-
-    # PDF pelo conteúdo real
-    if dados.startswith(
-        b"%PDF"
-    ):
-        return "pdf"
+    if inicio.startswith(b"%PDF"):
+        return "PDF"
 
     if "application/pdf" in content_type:
-        return "pdf"
+        return "PDF"
 
-    # Imagens
-    if content_type.startswith(
-        "image/"
-    ):
-        return "imagem"
+    if content_type.startswith("image/"):
+        return "IMAGEM"
 
-    # HTML
-    if (
-        "text/html" in content_type
-        or "application/xhtml+xml"
-        in content_type
-    ):
-        return "pagina"
+    if "text/html" in content_type:
+        return "HTML"
 
-    # Fallback
-    if parece_pdf(url):
-        return "pdf"
-
-    return "outro"
+    return "OUTRO"
 
 
 # ============================================================
-# EXTRAÇÃO DE LINKS
+# EXTRAIR LINKS
 # ============================================================
 
-def extrair_links(
-    html,
-    pagina_url
-):
+def extrair_links(html, pagina):
 
     soup = BeautifulSoup(
         html,
         "html.parser"
     )
 
-    encontrados = []
+    links = []
 
-    # --------------------------------------------------------
-    # A
-    # --------------------------------------------------------
+    # Links normais
+    for tag in soup.find_all("a"):
 
-    for tag in soup.find_all(
-        "a"
-    ):
-
-        href = tag.get(
-            "href"
-        )
+        href = tag.get("href")
 
         if not href:
             continue
 
         url = normalizar_url(
             href,
-            pagina_url
+            pagina
         )
 
         if not url:
             continue
 
-        texto = limpar_texto(
-            tag.get_text(
-                " ",
-                strip=True
-            )
+        texto = tag.get_text(
+            " ",
+            strip=True
         )
 
-        # Caso o link contenha imagem
-        img = tag.find(
-            "img"
-        )
+        # Se o link contém imagem,
+        # também pegamos o ALT.
+        imagem = tag.find("img")
 
-        alt = ""
+        if imagem and not texto:
 
-        if img:
-            alt = limpar_texto(
-                img.get(
-                    "alt",
-                    ""
-                )
+            texto = imagem.get(
+                "alt",
+                ""
             )
 
-        if not texto:
-            texto = alt
-
-        encontrados.append(
+        links.append(
             {
-                "url": url,
-                "texto": texto,
-                "origem": pagina_url,
-                "elemento": "a",
+                "texto": texto.strip(),
+                "url": url
             }
         )
 
-    # --------------------------------------------------------
-    # AREA / MAP
-    # --------------------------------------------------------
+    # Áreas clicáveis
+    for tag in soup.find_all("area"):
 
-    for tag in soup.find_all(
-        "area"
-    ):
-
-        href = tag.get(
-            "href"
-        )
+        href = tag.get("href")
 
         if not href:
             continue
 
         url = normalizar_url(
             href,
-            pagina_url
+            pagina
         )
 
-        if not url:
-            continue
+        if url:
 
-        encontrados.append(
-            {
-                "url": url,
-                "texto": limpar_texto(
-                    tag.get(
+            links.append(
+                {
+                    "texto": tag.get(
                         "alt",
                         ""
-                    )
-                ),
-                "origem": pagina_url,
-                "elemento": "area",
-            }
-        )
+                    ),
+                    "url": url
+                }
+            )
 
-    # --------------------------------------------------------
-    # FORM ACTION
-    # --------------------------------------------------------
+    # Formulários
+    for tag in soup.find_all("form"):
 
-    for tag in soup.find_all(
-        "form"
-    ):
-
-        action = tag.get(
-            "action"
-        )
+        action = tag.get("action")
 
         if not action:
             continue
 
         url = normalizar_url(
             action,
-            pagina_url
-        )
-
-        if not url:
-            continue
-
-        encontrados.append(
-            {
-                "url": url,
-                "texto": limpar_texto(
-                    tag.get(
-                        "title",
-                        ""
-                    )
-                ),
-                "origem": pagina_url,
-                "elemento": "form",
-            }
-        )
-
-    # --------------------------------------------------------
-    # URLS ESCRITAS NO HTML
-    # --------------------------------------------------------
-
-    padrao_url = re.compile(
-        r'https?://[^\s"\'<>]+',
-        re.IGNORECASE
-    )
-
-    for encontrada in padrao_url.findall(
-        html
-    ):
-
-        encontrada = encontrada.rstrip(
-            ".,;:)]}"
-        )
-
-        url = normalizar_url(
-            encontrada
+            pagina
         )
 
         if url:
-            encontrados.append(
+
+            links.append(
                 {
-                    "url": url,
-                    "texto": "",
-                    "origem": pagina_url,
-                    "elemento": "texto",
+                    "texto": tag.get(
+                        "title",
+                        ""
+                    ),
+                    "url": url
                 }
             )
 
-    # --------------------------------------------------------
-    # DEDUPLICAÇÃO
-    # --------------------------------------------------------
-
+    # Remove duplicados
     resultado = []
-
     vistos = set()
 
-    for item in encontrados:
+    for item in links:
 
         chave = (
-            item["url"],
-            item["texto"]
+            item["texto"],
+            item["url"]
         )
 
         if chave in vistos:
             continue
 
-        vistos.add(
-            chave
-        )
+        vistos.add(chave)
 
-        resultado.append(
-            item
-        )
+        resultado.append(item)
 
     return resultado
 
@@ -615,30 +291,11 @@ def extrair_links(
 # ============================================================
 
 def salvar_link(
+    origem,
     item,
     tipo,
-    resposta=None
+    response
 ):
-
-    status = None
-    content_type = ""
-    url_final = item["url"]
-
-    if resposta is not None:
-
-        status = resposta.status_code
-
-        content_type = (
-            resposta.headers
-            .get(
-                "Content-Type",
-                ""
-            )
-        )
-
-        url_final = normalizar_url(
-            resposta.url
-        )
 
     conn.execute(
         """
@@ -647,23 +304,24 @@ def salvar_link(
             pagina_origem,
             texto,
             url,
-            tipo_detectado,
-            url_final,
-            status_http,
-            content_type,
-            coletado_em
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            item["origem"],
-            item["texto"],
-            item["url"],
             tipo,
             url_final,
             status,
-            content_type,
-            agora()
+            content_type
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            origem,
+            item["texto"],
+            item["url"],
+            tipo,
+            response.url,
+            response.status_code,
+            response.headers.get(
+                "Content-Type",
+                ""
+            )
         )
     )
 
@@ -674,215 +332,115 @@ def salvar_link(
 # PDF
 # ============================================================
 
-pdfs_vistos = set()
-
-
-def processar_pdf(
+def salvar_pdf(
     url,
     origem,
-    resposta
+    response
 ):
 
-    if url in pdfs_vistos:
-        return
+    data = response.content
 
-    pdfs_vistos.add(
-        url
-    )
+    digest = sha256(data)
 
-    stats[
-        "pdfs_detectados"
-    ] += 1
-
-    dados = resposta.content
-
-    if len(dados) > MAX_PDF:
-        raise RuntimeError(
-            "PDF excedeu o limite."
-        )
-
-    digest = sha256_bytes(
-        dados
-    )
-
-    url_final = normalizar_url(
-        resposta.url
-    )
-
-    # Se o mesmo PDF já apareceu por outro link,
-    # não criamos outra cópia.
-    cursor = conn.execute(
+    # Não baixar duas vezes o mesmo conteúdo.
+    existente = conn.execute(
         """
         SELECT arquivo_pdf
         FROM documentos
         WHERE sha256 = ?
-        LIMIT 1
         """,
-        (
-            digest,
-        )
-    )
-
-    existente = cursor.fetchone()
+        (digest,)
+    ).fetchone()
 
     if existente:
-
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO documentos
-            (
-                url,
-                url_final,
-                pagina_origem,
-                nome,
-                arquivo_pdf,
-                arquivo_texto,
-                paginas,
-                tamanho,
-                sha256,
-                content_type,
-                coletado_em,
-                status
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                url,
-                url_final,
-                origem,
-                Path(
-                    existente[0]
-                ).name,
-                existente[0],
-                "",
-                0,
-                len(dados),
-                digest,
-                resposta.headers.get(
-                    "Content-Type",
-                    ""
-                ),
-                agora(),
-                "duplicado"
-            )
-        )
-
-        conn.commit()
-
         return
 
-    nome_url = Path(
-        unquote(
-            urlparse(
-                url_final
-            ).path
-        )
+    caminho_url = urlparse(
+        response.url
+    ).path
+
+    nome = Path(
+        unquote(caminho_url)
     ).name
 
-    nome_url = nome_seguro(
-        nome_url
-    )
+    nome = nome_seguro(nome)
 
-    if not nome_url.lower().endswith(
-        ".pdf"
-    ):
-        nome_url += ".pdf"
+    if not nome.lower().endswith(".pdf"):
+        nome += ".pdf"
 
-    caminho_pdf = (
-        PDF_DIR
-        / nome_url
-    )
+    caminho = PDF_DIR / nome
 
     contador = 2
 
-    while caminho_pdf.exists():
+    while caminho.exists():
 
-        caminho_pdf = (
+        caminho = (
             PDF_DIR
-            / (
-                Path(
-                    nome_url
-                ).stem
-                + f"_{contador}.pdf"
-            )
+            / f"{Path(nome).stem}_{contador}.pdf"
         )
 
         contador += 1
 
-    caminho_pdf.write_bytes(
-        dados
-    )
+    caminho.write_bytes(data)
 
     # --------------------------------------------------------
-    # EXTRAÇÃO DO TEXTO
+    # EXTRAIR TEXTO
     # --------------------------------------------------------
 
     texto = ""
-    numero_paginas = 0
+    paginas = 0
 
     try:
 
         reader = PdfReader(
-            str(caminho_pdf)
+            str(caminho)
         )
 
-        numero_paginas = len(
+        paginas = len(
             reader.pages
         )
 
-        paginas_texto = []
+        partes = []
 
         for numero, pagina in enumerate(
             reader.pages,
             start=1
         ):
 
-            try:
-
-                pagina_texto = (
-                    pagina.extract_text()
-                    or ""
-                )
-
-            except Exception:
-
-                pagina_texto = ""
-
-            pagina_texto = limpar_texto(
-                pagina_texto
+            conteudo = (
+                pagina.extract_text()
+                or ""
             )
 
-            if pagina_texto:
+            partes.append(
+                f"=== PÁGINA {numero} ===\n"
+                f"{conteudo}"
+            )
 
-                paginas_texto.append(
-                    "=== PÁGINA "
-                    + str(numero)
-                    + " ===\n"
-                    + pagina_texto
-                )
-
-        texto = "\n\n".join(
-            paginas_texto
-        )
+        texto = "\n\n".join(partes)
 
     except Exception as erro:
 
-        registrar_erro(
-            url,
-            origem,
-            "PDF_EXTRACAO",
-            str(erro)
+        conn.execute(
+            """
+            INSERT INTO erros
+            (url, mensagem)
+            VALUES (?, ?)
+            """,
+            (
+                url,
+                f"Erro ao ler PDF: {erro}"
+            )
         )
 
-    caminho_txt = (
-        PDF_TXT_DIR
-        / (
-            caminho_pdf.stem
-            + ".txt"
-        )
+        conn.commit()
+
+    texto_path = (
+        PDF_TEXT_DIR
+        / f"{caminho.stem}.txt"
     )
 
-    caminho_txt.write_text(
+    texto_path.write_text(
         texto,
         encoding="utf-8"
     )
@@ -899,190 +457,428 @@ def processar_pdf(
             arquivo_texto,
             paginas,
             tamanho,
-            sha256,
-            content_type,
-            coletado_em,
-            status
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            url,
-            url_final,
-            origem,
-            caminho_pdf.name,
-            str(caminho_pdf),
-            str(caminho_txt),
-            numero_paginas,
-            len(dados),
-            digest,
-            resposta.headers.get(
-                "Content-Type",
-                ""
-            ),
-            agora(),
-            "baixado"
-        )
-    )
-
-    conn.commit()
-
-    stats[
-        "pdfs_baixados"
-    ] += 1
-
-    print(
-        f"      PDF BAIXADO: "
-        f"{caminho_pdf.name} "
-        f"({len(dados)} bytes)"
-    )
-
-
-# ============================================================
-# IMAGEM
-# ============================================================
-
-imagens_vistas = set()
-
-
-def processar_imagem(
-    url,
-    origem,
-    resposta
-):
-
-    if url in imagens_vistas:
-        return
-
-    imagens_vistas.add(
-        url
-    )
-
-    dados = resposta.content
-
-    digest = sha256_bytes(
-        dados
-    )
-
-    url_final = normalizar_url(
-        resposta.url
-    )
-
-    nome = Path(
-        unquote(
-            urlparse(
-                url_final
-            ).path
-        )
-    ).name
-
-    nome = nome_seguro(
-        nome
-    )
-
-    if "." not in nome:
-
-        extensao = (
-            resposta.headers
-            .get(
-                "Content-Type",
-                ""
-            )
-            .split("/")
-            [-1]
-            .split(";")
-            [0]
-        )
-
-        if extensao:
-            nome += "." + extensao
-
-    caminho = (
-        IMAGEM_DIR
-        / nome
-    )
-
-    contador = 2
-
-    while caminho.exists():
-
-        caminho = (
-            IMAGEM_DIR
-            / (
-                Path(
-                    nome
-                ).stem
-                + f"_{contador}"
-                + Path(nome).suffix
-            )
-        )
-
-        contador += 1
-
-    caminho.write_bytes(
-        dados
-    )
-
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO imagens
-        (
-            url,
-            url_final,
-            pagina_origem,
-            arquivo,
-            content_type,
-            tamanho,
-            sha256,
-            coletado_em,
-            status
+            sha256
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             url,
-            url_final,
+            response.url,
             origem,
+            caminho.name,
             str(caminho),
-            resposta.headers.get(
-                "Content-Type",
-                ""
-            ),
-            len(dados),
-            digest,
-            agora(),
-            "baixada"
+            str(texto_path),
+            paginas,
+            len(data),
+            digest
         )
     )
 
     conn.commit()
 
-    stats[
-        "imagens"
-    ] += 1
+    print(
+        f"PDF BAIXADO: {caminho.name}"
+    )
 
 
 # ============================================================
-# ERROS
+# PROCESSAR A PÁGINA
 # ============================================================
 
-def registrar_erro(
-    url,
-    origem,
-    tipo,
-    mensagem
-):
+def processar_pagina(url):
 
-    stats[
-        "erros"
-    ] += 1
+    print()
+    print("=" * 60)
+    print("PÁGINA:")
+    print(url)
+    print("=" * 60)
+
+    response = session.get(
+        url,
+        timeout=60
+    )
+
+    response.raise_for_status()
+
+    tipo = identificar_tipo(response)
+
+    if tipo != "HTML":
+
+        print(
+            "Não é HTML:",
+            tipo
+        )
+
+        return []
+
+    html = response.text
+
+    soup = BeautifulSoup(
+        html,
+        "html.parser"
+    )
+
+    titulo = ""
+
+    if soup.title:
+
+        titulo = soup.title.get_text(
+            " ",
+            strip=True
+        )
+
+    # Salvar HTML
+    numero = conn.execute(
+        "SELECT COUNT(*) FROM paginas"
+    ).fetchone()[0] + 1
+
+    html_path = (
+        HTML_DIR
+        / f"pagina_{numero:04d}.html"
+    )
+
+    text_path = (
+        TEXT_DIR
+        / f"pagina_{numero:04d}.txt"
+    )
+
+    html_path.write_text(
+        html,
+        encoding="utf-8"
+    )
+
+    text_path.write_text(
+        soup.get_text(
+            "\n",
+            strip=True
+        ),
+        encoding="utf-8"
+    )
 
     conn.execute(
         """
-        INSERT INTO erros
+        INSERT OR IGNORE INTO paginas
         (
             url,
+            titulo,
+            arquivo_html,
+            arquivo_texto
+        )
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            url,
+            titulo,
+            str(html_path),
+            str(text_path)
+        )
+    )
+
+    conn.commit()
+
+    links = extrair_links(
+        html,
+        response.url
+    )
+
+    print(
+        "Links encontrados:",
+        len(links)
+    )
+
+    novas_paginas = []
+
+    for item in links:
+
+        link = item["url"]
+
+        print(
+            "  →",
+            item["texto"][:60],
+            "|",
+            link
+        )
+
+        try:
+
+            r = session.get(
+                link,
+                timeout=60,
+                allow_redirects=True
+            )
+
+            tipo = identificar_tipo(r)
+
+            salvar_link(
+                url,
+                item,
+                tipo,
+                r
+            )
+
+            if tipo == "PDF":
+
+                salvar_pdf(
+                    link,
+                    url,
+                    r
+                )
+
+            elif tipo == "HTML":
+
+                final = normalizar_url(
+                    r.url
+                )
+
+                p = urlparse(final)
+
+                # Só continua dentro do SDQ.
+                if (
+                    p.netloc.lower()
+                    == DOMINIO
+                    and p.path.startswith(
+                        "/py/sdqinfo/"
+                    )
+                ):
+
+                    novas_paginas.append(
+                        final
+                    )
+
+        except Exception as erro:
+
+            print(
+                "ERRO:",
+                link,
+                erro
+            )
+
+            conn.execute(
+                """
+                INSERT INTO erros
+                (url, mensagem)
+                VALUES (?, ?)
+                """,
+                (
+                    link,
+                    str(erro)
+                )
+            )
+
+            conn.commit()
+
+    return novas_paginas
+
+
+# ============================================================
+# COLETA
+# ============================================================
+
+visitadas = set()
+fila = [URL_INICIAL]
+
+while fila:
+
+    url = fila.pop(0)
+
+    if url in visitadas:
+        continue
+
+    visitadas.add(url)
+
+    try:
+
+        novas = processar_pagina(
+            url
+        )
+
+        for nova in novas:
+
+            if nova not in visitadas:
+
+                fila.append(nova)
+
+    except Exception as erro:
+
+        print(
+            "ERRO NA PÁGINA:",
+            url,
+            erro
+        )
+
+        conn.execute(
+            """
+            INSERT INTO erros
+            (url, mensagem)
+            VALUES (?, ?)
+            """,
+            (
+                url,
+                str(erro)
+            )
+        )
+
+        conn.commit()
+
+
+# ============================================================
+# EXPORTAR LINKS CSV
+# ============================================================
+
+csv_path = (
+    LINK_DIR
+    / "todos_os_links.csv"
+)
+
+with csv_path.open(
+    "w",
+    newline="",
+    encoding="utf-8-sig"
+) as arquivo:
+
+    writer = csv.writer(
+        arquivo
+    )
+
+    writer.writerow(
+        [
+            "pagina_origem",
+            "texto",
+            "url",
+            "tipo",
+            "url_final",
+            "status",
+            "content_type"
+        ]
+    )
+
+    for row in conn.execute(
+        """
+        SELECT
             pagina_origem,
+            texto,
+            url,
             tipo,
-            mensagem,
-        
+            url_final,
+            status,
+            content_type
+        FROM links
+        """
+    ):
+
+        writer.writerow(row)
+
+
+# ============================================================
+# RESUMO
+# ============================================================
+
+paginas = conn.execute(
+    "SELECT COUNT(*) FROM paginas"
+).fetchone()[0]
+
+links = conn.execute(
+    "SELECT COUNT(*) FROM links"
+).fetchone()[0]
+
+pdfs = conn.execute(
+    "SELECT COUNT(*) FROM documentos"
+).fetchone()[0]
+
+erros = conn.execute(
+    "SELECT COUNT(*) FROM erros"
+).fetchone()[0]
+
+
+resumo = f"""
+SDQ DATABASE
+============
+
+URL inicial:
+{URL_INICIAL}
+
+Páginas coletadas:
+{paginas}
+
+Links encontrados:
+{links}
+
+PDFs baixados:
+{pdfs}
+
+Erros:
+{erros}
+""".strip()
+
+
+(LOG_DIR / "resumo.txt").write_text(
+    resumo,
+    encoding="utf-8"
+)
+
+
+# ============================================================
+# JSON
+# ============================================================
+
+dados = {
+    "url_inicial": URL_INICIAL,
+    "paginas": paginas,
+    "links": links,
+    "pdfs": pdfs,
+    "erros": erros
+}
+
+(DB_DIR / "resumo.json").write_text(
+    json.dumps(
+        dados,
+        ensure_ascii=False,
+        indent=2
+    ),
+    encoding="utf-8"
+)
+
+
+# ============================================================
+# FECHAR BANCO
+# ============================================================
+
+conn.close()
+
+
+# ============================================================
+# ZIP
+# ============================================================
+
+zip_path = Path(
+    "sdq-database-completo.zip"
+)
+
+with zipfile.ZipFile(
+    zip_path,
+    "w",
+    zipfile.ZIP_DEFLATED
+) as zip_file:
+
+    for arquivo in BASE.rglob("*"):
+
+        if arquivo.is_file():
+
+            zip_file.write(
+                arquivo,
+                arquivo.relative_to(
+                    BASE.parent
+                )
+            )
+
+
+print()
+print("=" * 60)
+print("COLETA CONCLUÍDA")
+print("=" * 60)
+print(resumo)
+print()
+print(
+    "Arquivo criado:",
+    zip_path
+)
